@@ -165,12 +165,12 @@ describe('extractFrontmatterAndBody', () => {
   });
 
   it('should match as empty frontmatter and body when there is no frontmatter', () => {
-    // Both the frontmatter and the body match as empty when there is no
-    // frontmatter.
+    // When there is no frontmatter, the frontmatter is empty and the body is
+    // the entire source document.
     const source = 'No frontmatter here.';
     const { frontmatter, body } = extractFrontmatterAndBody(source);
     expect(frontmatter).toBe('');
-    expect(body).toBe('');
+    expect(body).toBe(source);
   });
 });
 
@@ -714,7 +714,6 @@ Template content`;
   });
 
   it('should handle document with empty frontmatter', () => {
-    // TODO(#495): Check whether this is the correct behavior.
     const source = '---\n\n---\nJust template content';
     const result = parseDocument(source);
     expect(result).toMatchObject({

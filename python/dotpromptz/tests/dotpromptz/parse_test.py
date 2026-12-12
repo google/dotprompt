@@ -201,13 +201,13 @@ class TestExtractFrontmatterAndBody(unittest.TestCase):
     def test_extract_frontmatter_and_body_no_frontmatter(self) -> None:
         """Test extracting body when no frontmatter is present.
 
-        Both the frontmatter and body are empty strings, when there
-        is no frontmatter marker.
+        When there is no frontmatter marker, the frontmatter is empty and the
+        body is the entire source document.
         """
         input_str = 'Hello World'
         frontmatter, body = extract_frontmatter_and_body(input_str)
         assert frontmatter == ''
-        assert body == ''
+        assert body == 'Hello World'
 
 
 class TestTransformMessagesToHistory(unittest.TestCase):

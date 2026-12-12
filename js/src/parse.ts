@@ -123,7 +123,8 @@ export function extractFrontmatterAndBody(source: string) {
     const [, frontmatter, body] = match;
     return { frontmatter, body };
   }
-  return { frontmatter: '', body: '' };
+  // No frontmatter markers: frontmatter is empty, body is the source.
+  return { frontmatter: '', body: source };
 }
 
 /**
