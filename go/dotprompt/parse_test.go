@@ -210,16 +210,13 @@ func TestExtractFrontmatterAndBody(t *testing.T) {
 	})
 
 	t.Run("should return empty strings when there is no frontmatter marker", func(t *testing.T) {
-		// TODO(#495): May be change this behavior to return a matching body when
-		// there is no frontmatter marker and we have a body. This may need to
-		// be done across all the runtimes.
 		inputStr := "Hello World"
 		frontmatter, body := extractFrontmatterAndBody(inputStr)
 		if frontmatter != "" {
 			t.Errorf("frontmatter = %q, want \"\"", frontmatter)
 		}
-		if body != "" {
-			t.Errorf("body = %q, want \"\"", body)
+		if body != inputStr {
+			t.Errorf("body = %q, want %q", body, inputStr)
 		}
 	})
 }

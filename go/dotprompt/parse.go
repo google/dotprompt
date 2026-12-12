@@ -109,7 +109,8 @@ func extractFrontmatterAndBody(source string) (string, string) {
 		// Try the empty frontmatter pattern
 		match = EmptyFrontmatterRegex.FindStringSubmatch(source)
 		if match == nil {
-			return "", ""
+			// No frontmatter markers: frontmatter is empty, body is the source.
+			return "", source
 		}
 		return "", match[1]
 	}
