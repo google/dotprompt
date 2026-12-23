@@ -16,8 +16,11 @@
 
 name: Release JS
 
-permissions:
-  contents: read
+permissions: {}
+
+concurrency:
+  group: release-js-${{ github.ref }}
+  cancel-in-progress: false
 
 on:
   workflow_dispatch:
@@ -33,38 +36,139 @@ on:
 
 jobs:
   build:
-    name: Run build tasks
+    name: Build, test, and publish via OSS Exit Gate
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
-    - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-    - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
-    - name: Set up node v21
-      uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
-      with:
-        node-version: 21.x
-        cache: 'pnpm'
-    - name: Extract branch name
-      shell: bash
-      run: echo "branch=${GITHUB_HEAD_REF:-${GITHUB_REF#refs/heads/}}" >> $GITHUB_OUTPUT
-      id: extract_branch
-    - name: Install dependencies
-      working-directory: ./js
-      run: pnpm install
-    - name: Run build script
-      working-directory: ./js
-      run: pnpm build
-    - name: Run js tests
-      working-directory: ./js
-      run: pnpm test
-    - name: Set up node v21
-      uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
-      with:
-        node-version: 21.x
-        cache: 'pnpm'
-        registry-url: 'https://wombat-dressing-room.appspot.com/'
-    - name: release script
-      shell: bash
-      run: RELEASE_BRANCH=${STEPS_EXTRACT_BRANCH_OUTPUTS_BRANCH} RELEASE_TAG=${{ inputs.releaseTag }} .github/scripts/release.sh
-      env:
-        NODE_AUTH_TOKEN: ${{ secrets.NODE_AUTH_TOKEN }}
-        STEPS_EXTRACT_BRANCH_OUTPUTS_BRANCH: ${{ steps.extract_branch.outputs.branch }}
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 21.x
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        working-directory: ./js
+        run: pnpm install --frozen-lockfile
+
+      - name: Run build script
+        working-directory: ./js
+        run: pnpm build
+
+      - name: Run js tests
+        working-directory: ./js
+        run: pnpm test
+
+      - name: Pack and validate tarball before cloud authentication
+        id: pack
+        working-directory: ./js
+        shell: bash
+        run: |
+          set -euo pipefail
+          pkg_name="$(jq -er '.name' package.json)"
+          pkg_version="$(jq -er '.version' package.json)"
+          if [[ "${pkg_name}" != "dotprompt" ]]; then
+            echo "::error::Unexpected package name '${pkg_name}'"
+            exit 1
+          fi
+
+          pack_dir="${RUNNER_TEMP}/npm-pack"
+          rm -rf "${pack_dir}"
+          mkdir -p "${pack_dir}"
+          pnpm pack --pack-destination "${pack_dir}" >/dev/null
+
+          shopt -s nullglob
+          tarballs=("${pack_dir}"/*.tgz)
+          if [[ "${#tarballs[@]}" -ne 1 ]]; then
+            echo "::error::Expected exactly 1 packed tarball in ${pack_dir}, found ${#tarballs[@]}"
+            exit 1
+          fi
+          tarball="${tarballs[0]}"
+          tar_entries="$(tar -tzf "${tarball}")"
+          if ! printf '%s\n' "${tar_entries}" | grep -q '^package/dist/'; then
+            echo "::error::Expected built files under package/dist/ in tarball: ${tarball}"
+            printf '%s\n' "${tar_entries}"
+            exit 1
+          fi
+          if printf '%s\n' "${tar_entries}" | grep -Eq '(^|/)(gha-creds-[^/]*\.json|\.npmrc|manifest\.json)$'; then
+            echo "::error::Refusing to publish tarball containing credentials or manifest metadata: ${tarball}"
+            printf '%s\n' "${tar_entries}"
+            exit 1
+          fi
+
+          {
+            echo "name=${pkg_name}"
+            echo "version=${pkg_version}"
+            echo "tarball=${tarball}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Authenticate to Google Cloud (OSS Exit Gate)
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: 'projects/305452601764/locations/global/workloadIdentityPools/builders/providers/github'
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+
+      - name: Clean up prior staged version from staging repo
+        shell: bash
+        env:
+          PKG_NAME: ${{ steps.pack.outputs.name }}
+          PKG_VERSION: ${{ steps.pack.outputs.version }}
+        run: |
+          set -euo pipefail
+          existing_pkg="$(gcloud artifacts packages list \
+            --project="oss-exit-gate-prod" \
+            --location="us" \
+            --repository="dotprompt--npm" \
+            --format=json | jq -r --arg pkg "${PKG_NAME}" \
+              '.[] | select(
+                .name == $pkg
+                or (.name | endswith("/packages/" + $pkg))
+                or (.name | endswith("/packages/" + ($pkg | gsub("/"; "%2F") | gsub("\\+"; "%2B") | gsub("\\^"; "%5E"))))
+                or (.name | endswith("/packages/" + ($pkg | @uri)))
+              ) | .name')"
+          if [[ -n "${existing_pkg}" ]]; then
+            existing_ver="$(gcloud artifacts versions list \
+              --project="oss-exit-gate-prod" \
+              --location="us" \
+              --repository="dotprompt--npm" \
+              --package="${PKG_NAME}" \
+              --format=json | jq -r --arg ver "${PKG_VERSION}" \
+                '.[] | select(
+                  .name == $ver
+                  or (.name | endswith("/versions/" + $ver))
+                  or (.name | endswith("/versions/" + ($ver | gsub("/"; "%2F") | gsub("\\+"; "%2B") | gsub("\\^"; "%5E"))))
+                  or (.name | endswith("/versions/" + ($ver | @uri)))
+                ) | .name')"
+            if [[ -n "${existing_ver}" ]]; then
+              echo "Deleting prior staged version ${PKG_NAME}@${PKG_VERSION}..."
+              gcloud artifacts versions delete "${PKG_VERSION}" \
+                --project="oss-exit-gate-prod" \
+                --location="us" \
+                --repository="dotprompt--npm" \
+                --package="${PKG_NAME}" \
+                --delete-tags \
+                --quiet
+            fi
+          fi
+
+      - name: Stage tarball to Artifact Registry and trigger OSS Exit Gate
+        shell: bash
+        env:
+          PKG_NAME: ${{ steps.pack.outputs.name }}
+          PKG_VERSION: ${{ steps.pack.outputs.version }}
+          TARBALL: ${{ steps.pack.outputs.tarball }}
+          RELEASE_TAG: ${{ inputs.releaseTag }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: bash .github/scripts/release.sh
