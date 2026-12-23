@@ -119,24 +119,48 @@ jobs:
       - name: Set up Cloud SDK
         uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
 
-      - name: Clean up stale releases from staging repo
+      - name: Clean up prior staged version from staging repo
         shell: bash
+        env:
+          PKG_NAME: ${{ steps.pack.outputs.name }}
+          PKG_VERSION: ${{ steps.pack.outputs.version }}
         run: |
           set -euo pipefail
-          packages=$(gcloud artifacts packages list \
+          existing_pkg="$(gcloud artifacts packages list \
             --project="oss-exit-gate-prod" \
             --location="us" \
             --repository="dotprompt--npm" \
-            --format="value(name)" 2>/dev/null || true)
-          while IFS= read -r pkg; do
-            [[ -n "${pkg}" ]] || continue
-            echo "Deleting stale staged package: ${pkg}..."
-            gcloud artifacts packages delete "${pkg}" \
+            --format=json | jq -r --arg pkg "${PKG_NAME}" \
+              '.[] | select(
+                .name == $pkg
+                or (.name | endswith("/packages/" + $pkg))
+                or (.name | endswith("/packages/" + ($pkg | gsub("/"; "%2F") | gsub("\\+"; "%2B") | gsub("\\^"; "%5E"))))
+                or (.name | endswith("/packages/" + ($pkg | @uri)))
+              ) | .name')"
+          if [[ -n "${existing_pkg}" ]]; then
+            existing_ver="$(gcloud artifacts versions list \
               --project="oss-exit-gate-prod" \
               --location="us" \
               --repository="dotprompt--npm" \
-              --quiet
-          done <<< "${packages}"
+              --package="${PKG_NAME}" \
+              --format=json | jq -r --arg ver "${PKG_VERSION}" \
+                '.[] | select(
+                  .name == $ver
+                  or (.name | endswith("/versions/" + $ver))
+                  or (.name | endswith("/versions/" + ($ver | gsub("/"; "%2F") | gsub("\\+"; "%2B") | gsub("\\^"; "%5E"))))
+                  or (.name | endswith("/versions/" + ($ver | @uri)))
+                ) | .name')"
+            if [[ -n "${existing_ver}" ]]; then
+              echo "Deleting prior staged version ${PKG_NAME}@${PKG_VERSION}..."
+              gcloud artifacts versions delete "${PKG_VERSION}" \
+                --project="oss-exit-gate-prod" \
+                --location="us" \
+                --repository="dotprompt--npm" \
+                --package="${PKG_NAME}" \
+                --delete-tags \
+                --quiet
+            fi
+          fi
 
       - name: Stage tarball to Artifact Registry and trigger OSS Exit Gate
         shell: bash
